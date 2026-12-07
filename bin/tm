@@ -17,6 +17,7 @@ rex-attach is the same program: without NAME it attaches "main" instead of the c
 import argparse
 import asyncio
 import base64
+import collections
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import termios
+import time
 import tty
 import zlib
 
@@ -175,6 +177,214 @@ def attach(rex, session, independent):
     sys.exit(0)
 
 
+def ws_frame(payload):
+    """A WebSocket binary message from the server (not masked)."""
+    n = len(payload)
+    if n < 126:
+        head = bytes([0x82, n])
+    elif n < 65536:
+        head = bytes([0x82, 126]) + n.to_bytes(2, 'big')
+    else:
+        head = bytes([0x82, 127]) + n.to_bytes(8, 'big')
+    return head + payload
+
+
+class Snapshots:
+    """Take the history out of a data connection's snapshot, so that the live
+    output (what you type) does not wait behind it on a slow SSH link.
+
+    A data connection carries an HTTP upgrade, then WebSocket frames: first
+    the server's WELCOME, then the stream. When the GUI opened it with HELLO
+    (not RESUME), the stream starts with a Ghostty snapshot: records of a
+    10-byte header (tag, length, CRC) and a payload. The records up to READY
+    hold the screen, the ones after it up to END the history. The GUI gets
+    the screen, a DEFERRED record (it names this channel), and the live
+    output at once; the history goes to the Backlog."""
+    MAGIC, READY, END, DEFERRED = b'GHOSTSNP\x01\x00', 5, 6, 0xFFF0
+
+    def __init__(self, channel):
+        self.channel = channel
+        self.fresh = None  # True: the GUI sent HELLO, a snapshot comes
+        self.up_buffer, self.up_http = bytearray(), False
+        self.buffer, self.state = bytearray(), 'http'  # http, frames, pass
+        self.welcomed = self.rewriting = self.ended = False
+        self.part = 'magic'  # magic, screen, history, live
+        self.head, self.left, self.tag = bytearray(), 0, 0
+
+    def up(self, data):
+        """Bytes from the GUI: is it a fresh stream (HELLO)?"""
+        if self.fresh is not None:
+            return
+        self.up_buffer += data
+        buffer = self.up_buffer
+        if not self.up_http:
+            end = buffer.find(b'\r\n\r\n')
+            if end < 0:
+                if len(buffer) > 65536: self.fresh = False
+                return
+            if not buffer.startswith(b'GET /api/data'):
+                self.fresh = False
+                return
+            del buffer[:end + 4]
+            self.up_http = True
+        if len(buffer) < 2:
+            return
+        n = buffer[1] & 127
+        start = 2 + (2 if n == 126 else 8 if n == 127 else 0)
+        if not buffer[1] & 0x80:
+            self.fresh = False
+        elif len(buffer) >= start + 5:
+            self.fresh = buffer[0] & 15 == 2 and buffer[start + 4] ^ buffer[start] == 1
+        if self.fresh is not None:
+            self.up_buffer = None
+
+    def down(self, data):
+        """Bytes from the server. Returns (bytes for the GUI now, history
+        bytes, whether the history ended)."""
+        out, history = bytearray(), bytearray()
+        buffer = self.buffer
+        buffer += data
+        if self.state == 'http':
+            end = buffer.find(b'\r\n\r\n')
+            if end < 0:
+                if len(buffer) <= 65536:
+                    return b'', b'', False
+                self.state = 'pass'
+            else:
+                out += buffer[:end + 4]
+                self.state = 'frames' if buffer.startswith(b'HTTP/1.1 101') else 'pass'
+                del buffer[:end + 4]
+        while self.state == 'frames' and len(buffer) >= 2:
+            b0, b1 = buffer[0], buffer[1]
+            if b1 & 0x80 or b0 & 0x70:  # masked, or an extension: leave it alone
+                self.state = 'pass'
+                break
+            n, start = b1 & 127, 2
+            if n >= 126:
+                start = 4 if n == 126 else 10
+                if len(buffer) < start: break
+                n = int.from_bytes(buffer[2:start], 'big')
+            if len(buffer) < start + n: break
+            opcode, fin = b0 & 15, bool(b0 & 0x80)
+            if opcode >= 8 or not self.welcomed or not (self.rewriting or self.fresh and self.part != 'live'):
+                out += buffer[:start + n]
+                if opcode < 8 and fin: self.welcomed = True
+            else:
+                # Each frame's live bytes go as a whole message: the stream
+                # is bytes, its message boundaries mean nothing.
+                live = self.stream(buffer[start:start + n], history)
+                if live: out += ws_frame(live)
+                self.rewriting = not fin
+            del buffer[:start + n]
+        if self.state == 'pass':
+            out += buffer
+            buffer.clear()
+        ended, self.ended = self.ended, False
+        return bytes(out), bytes(history), ended
+
+    def stream(self, data, history):
+        live, i = bytearray(), 0
+        while i < len(data):
+            if self.part == 'live':
+                live += data[i:]
+                break
+            if self.part == 'magic':
+                take = data[i:i + 10 - len(self.head)]
+                self.head += take
+                i += len(take)
+                if len(self.head) == 10:
+                    live += self.head
+                    self.part = 'screen' if self.head == self.MAGIC else 'live'
+                    self.head = bytearray()
+                continue
+            sink = live if self.part == 'screen' else history
+            if self.head is None:  # in a record's payload
+                take = data[i:i + self.left]
+                self.left -= len(take)
+            else:
+                take = data[i:i + 10 - len(self.head)]
+                self.head += take
+            sink += take
+            i += len(take)
+            if self.head is not None and len(self.head) == 10:
+                self.tag = int.from_bytes(self.head[:2], 'little')
+                self.left = int.from_bytes(self.head[2:6], 'little')
+                self.head = None
+            if self.head is None and not self.left:
+                self.head = bytearray()
+                if self.tag == self.READY and self.part == 'screen':
+                    payload = json.dumps({'id': self.channel}).encode()
+                    live += self.DEFERRED.to_bytes(2, 'little') + len(payload).to_bytes(4, 'little') + bytes(4) + payload
+                    self.part = 'history'
+                elif self.tag == self.END:
+                    self.ended = self.part == 'history'
+                    self.part = 'live'
+        return bytes(live)
+
+
+class Backlog:
+    """The histories held back from the data channels (Snapshots), sent when
+    the link has room: at most `window` bytes of them on the way to the GUI,
+    which acks each message. The window grows while the acks come back as
+    fast as on an idle link, and halves when they come late (a queue built up
+    on the link), so the live output never waits behind much history."""
+    CHUNK = 8*1024
+
+    def __init__(self, emit, compress):
+        self.emit, self.compress = emit, compress
+        self.queues = {}  # channel: [bytes, ended, zlib stream]
+        self.inflight = collections.deque()  # (size, time sent)
+        self.window, self.min_rtt, self.cut = 32*1024, None, 0.0
+        self.wake = asyncio.Event()
+
+    def add(self, channel, data, ended):
+        queue = self.queues.setdefault(channel, [bytearray(), False, zlib.compressobj(1) if self.compress else None])
+        queue[0] += data
+        queue[1] = queue[1] or ended
+        self.wake.set()
+
+    def drop(self, channel):
+        self.queues.pop(channel, None)
+
+    def ack(self):
+        if not self.inflight:
+            return
+        size, sent = self.inflight.popleft()
+        now = time.monotonic()
+        rtt = now - sent
+        self.min_rtt = rtt if self.min_rtt is None else min(self.min_rtt, rtt)
+        if rtt < self.min_rtt + 0.015:
+            self.window = min(self.window + size, 8 << 20)
+        elif now >= self.cut:
+            self.window = max(self.window // 2, 16 << 10)
+            self.cut = now + rtt
+        self.wake.set()
+
+    async def run(self):
+        while True:
+            self.wake.clear()
+            channel = next((c for c, q in self.queues.items() if q[0] or q[1]), None)
+            if channel is None or sum(size for size, _ in self.inflight) >= self.window:
+                try:
+                    await asyncio.wait_for(self.wake.wait(), 5)
+                except asyncio.TimeoutError:
+                    self.inflight.clear()  # acks lost: do not stall forever
+                continue
+            queue = self.queues[channel]
+            chunk = bytes(queue[0][:self.CHUNK])
+            del queue[0][:self.CHUNK]
+            message = {'type': 'history', 'id': channel}
+            if queue[2]:
+                chunk = queue[2].compress(chunk) + queue[2].flush(zlib.Z_SYNC_FLUSH)
+                message['z'] = 1
+            message['data'] = base64.b64encode(chunk).decode()
+            if queue[1] and not queue[0]:
+                message['end'] = 1
+                del self.queues[channel]
+            self.inflight.append((len(message['data']), time.monotonic()))
+            await self.emit(message)
+
+
 async def bridge(socket, session, independent=False):
     """Carry the GUI's Rex connections over this terminal: DCS messages out, JSON lines in."""
     token = secrets.token_hex(16)
@@ -188,6 +398,10 @@ async def bridge(socket, session, independent=False):
     # data to it then goes zlib-compressed (one stream per channel), about
     # three times smaller for terminal history on a slow SSH link.
     compress = False
+    # history=deferred: the GUI takes a snapshot's history apart (Snapshots,
+    # Backlog), so that typing shows before a long history came.
+    backlog = None
+    splits = {}
 
     async def emit(message):
         message['token'] = token
@@ -226,10 +440,17 @@ async def bridge(socket, session, independent=False):
         writer = None
         try:
             reader, writer = await asyncio.open_unix_connection(socket)
+            split = splits[channel] = Snapshots(channel) if backlog else None
             channels[channel] = writer
             await emit({'type': 'opened', 'id': channel})
             deflate = zlib.compressobj(1) if compress else None
             while data := await reader.read(32*1024):
+                if split:
+                    data, history, ended = split.down(data)
+                    if history or ended:
+                        backlog.add(channel, history, ended)
+                    if not data:
+                        continue
                 if deflate:
                     data = deflate.compress(data) + deflate.flush(zlib.Z_SYNC_FLUSH)
                     await emit({'type': 'data', 'id': channel, 'z': 1, 'data': base64.b64encode(data).decode()})
@@ -239,13 +460,15 @@ async def bridge(socket, session, independent=False):
             pass
         finally:
             channels.pop(channel, None)
+            splits.pop(channel, None)
+            if backlog: backlog.drop(channel)
             if writer: writer.close()
             await emit({'type': 'closed', 'id': channel})
 
     loop.add_reader(0, read_input)
     opening = {}
     try:
-        await emit({'type': 'hello', 'version': 1, 'session': session, 'pid': os.getpid(), 'endpoint': 'unix://' + socket, 'cwd': os.getcwd(), 'remote': bool(os.getenv('SSH_CONNECTION') or os.getenv('PROMPT_PURE_SSH_CONNECTION')), 'independent': independent, 'compress': ['zlib']})
+        await emit({'type': 'hello', 'version': 1, 'session': session, 'pid': os.getpid(), 'endpoint': 'unix://' + socket, 'cwd': os.getcwd(), 'remote': bool(os.getenv('SSH_CONNECTION') or os.getenv('PROMPT_PURE_SSH_CONNECTION')), 'independent': independent, 'compress': ['zlib'], 'history': 'deferred'})
         first = True
         while True:
             try:
@@ -259,6 +482,14 @@ async def bridge(socket, session, independent=False):
                 continue
             if message['type'] == 'attached':
                 compress = message.get('compress') == 'zlib'
+                if message.get('history') == 'deferred' and not backlog:
+                    backlog = Backlog(emit, compress)
+                    task = asyncio.create_task(backlog.run())
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
+                continue
+            if message['type'] == 'history_ack':
+                if backlog: backlog.ack()
                 continue
             channel = message.get('id')
             if not isinstance(channel, int) or channel < 1: continue
@@ -280,7 +511,9 @@ async def bridge(socket, session, independent=False):
                 if writer:
                     encoded = message.get('data', '')
                     if len(encoded) > 65536: raise ValueError('oversized bridge data')
-                    writer.write(base64.b64decode(encoded, validate=True))
+                    data = base64.b64decode(encoded, validate=True)
+                    if channel in splits: splits[channel].up(data)
+                    writer.write(data)
                     await writer.drain()
             elif kind == 'close':
                 task = opening.pop(channel, None)
