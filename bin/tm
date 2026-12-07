@@ -26,6 +26,7 @@ import subprocess
 import sys
 import termios
 import tty
+import zlib
 
 # Hidden from the chooser list (still in Independent attach).
 HIDDEN_LABELS = ('ppt', 'scc')
@@ -183,6 +184,10 @@ async def bridge(socket, session, independent=False):
     pending = bytearray()
     channels = {}
     tasks = set()
+    # The GUI answers the hello with compress=zlib when it can inflate: the
+    # data to it then goes zlib-compressed (one stream per channel), about
+    # three times smaller for terminal history on a slow SSH link.
+    compress = False
 
     async def emit(message):
         message['token'] = token
@@ -223,8 +228,13 @@ async def bridge(socket, session, independent=False):
             reader, writer = await asyncio.open_unix_connection(socket)
             channels[channel] = writer
             await emit({'type': 'opened', 'id': channel})
-            while data := await reader.read(12*1024):
-                await emit({'type': 'data', 'id': channel, 'data': base64.b64encode(data).decode()})
+            deflate = zlib.compressobj(1) if compress else None
+            while data := await reader.read(32*1024):
+                if deflate:
+                    data = deflate.compress(data) + deflate.flush(zlib.Z_SYNC_FLUSH)
+                    await emit({'type': 'data', 'id': channel, 'z': 1, 'data': base64.b64encode(data).decode()})
+                else:
+                    await emit({'type': 'data', 'id': channel, 'data': base64.b64encode(data).decode()})
         except (OSError, ConnectionError):
             pass
         finally:
@@ -235,7 +245,7 @@ async def bridge(socket, session, independent=False):
     loop.add_reader(0, read_input)
     opening = {}
     try:
-        await emit({'type': 'hello', 'version': 1, 'session': session, 'pid': os.getpid(), 'endpoint': 'unix://' + socket, 'cwd': os.getcwd(), 'remote': bool(os.getenv('SSH_CONNECTION') or os.getenv('PROMPT_PURE_SSH_CONNECTION')), 'independent': independent})
+        await emit({'type': 'hello', 'version': 1, 'session': session, 'pid': os.getpid(), 'endpoint': 'unix://' + socket, 'cwd': os.getcwd(), 'remote': bool(os.getenv('SSH_CONNECTION') or os.getenv('PROMPT_PURE_SSH_CONNECTION')), 'independent': independent, 'compress': ['zlib']})
         first = True
         while True:
             try:
@@ -246,6 +256,9 @@ async def bridge(socket, session, independent=False):
             if message is None or message['type'] == 'detach': break
             if message['type'] == 'request_detach':
                 await emit({'type': 'bye'})
+                continue
+            if message['type'] == 'attached':
+                compress = message.get('compress') == 'zlib'
                 continue
             channel = message.get('id')
             if not isinstance(channel, int) or channel < 1: continue
