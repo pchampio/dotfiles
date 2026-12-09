@@ -562,3 +562,18 @@ netusage() {
   ' /proc/net/dev
   echo "  since: $(uptime -s)  ($(uptime -p))"
 }
+
+parent_args() {
+  local pid=${1:?usage: parent_args <pid>}
+  local ppid
+  ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+  if [ -z "$ppid" ]; then
+    echo "parent_args: no process with PID $pid" >&2
+    return 1
+  fi
+  if [ -r "/proc/$ppid/cmdline" ]; then
+    tr '\0' ' ' < "/proc/$ppid/cmdline"; echo
+  else
+    ps -o args= -p "$ppid"
+  fi
+}
