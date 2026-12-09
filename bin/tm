@@ -6,7 +6,10 @@
   tm --independent NAME     attach, but keep this GUI's active tab and pane independent
   tm --list                 print the sessions as JSON
 
-Run it in a WezTerm Rex shell, also after SSH: the attachment goes through this terminal.
+Run it in a WezTerm Rex shell, also after SSH. tm only tells the GUI which server and
+session to show (an escape sequence), then ends: the GUI connects to the server itself,
+after SSH through its own ssh -L forward of the server's socket, as rex -S ssh://HOST does,
+with the options of the pane's ssh command (the same config, keys and ControlMaster).
 It starts this host's private Rex server if necessary (socket
 $XDG_RUNTIME_DIR/wezterm-rex/tm/server.sock) with the WezTerm companion
 config/rex/server.lua next to this script's directory.
@@ -15,18 +18,17 @@ The rex server binary: --rex, else runtime-rex/bin/rex next to this script's
 directory (the WezTerm Rex bundle), else rex on PATH (~/dotfiles/install/github_app rex).
 rex-attach is the same program: without NAME it attaches "main" instead of the chooser."""
 import argparse
-import asyncio
-import base64
 import json
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import subprocess
 import sys
 import termios
+import time
 import tty
-import zlib
 
 # Hidden from the chooser list (still in Independent attach).
 HIDDEN_LABELS = ('ppt', 'scc')
@@ -68,7 +70,7 @@ class Rex:
     def __init__(self, binary, endpoint, root):
         if not binary:
             sys.exit('tm: no rex executable. Install it with ~/dotfiles/install/github_app rex, or pass --rex PATH.')
-        self.binary, self.endpoint, self.root, self.ready = binary, endpoint, root, False
+        self.binary, self.endpoint, self.root, self.ready, self.instance = binary, endpoint, root, False, None
 
     def call(self, *args, **options):
         return subprocess.run([self.binary, '-S', self.endpoint, '--autostart=false', *args], check=True, **options)
@@ -94,6 +96,9 @@ class Rex:
         if not self.endpoint.startswith('unix://'):
             sys.exit('tm: the attachment needs a Unix socket on this host (unix://PATH).')
         keymap = json.loads(self.call('api', 'call', 'client.keymap', '{}', text=True, capture_output=True).stdout)
+        # The server process, as server.status reports it: the GUI checks
+        # that its own connection reaches this server.
+        self.instance = (keymap.get('config') or {}).get('instance_id')
         if not REQUIRED_ACTIONS <= {a['name'] for a in keymap.get('actions', [])}:
             sys.exit('tm: this Rex server has no WezTerm companion. Use the private server, '
                      'or load config/rex/server.lua in that server.')
@@ -163,134 +168,65 @@ def choose(sessions):
 
 
 def attach(rex, session, independent):
+    """Ask the GUI to show the session, and wait for its answer: a JSON line
+    on this terminal's input (attached, or failed with the reason)."""
     if not os.isatty(0) or not os.isatty(1):
         sys.exit('tm: run it in a WezTerm Rex shell (or after ssh -t).')
     rex.start()
+    token = secrets.token_hex(16)
+
+    def emit(message):
+        message['token'] = token
+        packet = b'\x1bP+r' + json.dumps(message, separators=(',', ':')).encode() + b'\x1b\\'
+        view = memoryview(packet)
+        while view:
+            view = view[os.write(1, view):]
+
     previous = termios.tcgetattr(0)
     try:
         tty.setraw(0)
-        asyncio.run(bridge(rex.endpoint[7:], session, independent))
+        emit({'type': 'hello', 'version': 2, 'session': session, 'pid': os.getpid(),
+              'endpoint': rex.endpoint, 'instance_id': rex.instance, 'cwd': os.getcwd(),
+              'remote': bool(os.getenv('SSH_CONNECTION') or os.getenv('PROMPT_PURE_SSH_CONNECTION')),
+              'independent': independent})
+        answer = wait_answer(token)
+        if answer is None:
+            emit({'type': 'cancel'})
     finally:
         termios.tcsetattr(0, termios.TCSADRAIN, previous)
+    if answer is None:
+        sys.exit(1)
+    if answer.get('type') != 'attached':
+        sys.exit('tm: ' + str(answer.get('error') or answer))
     sys.exit(0)
 
 
-async def bridge(socket, session, independent=False):
-    """Carry the GUI's Rex connections over this terminal: DCS messages out, JSON lines in."""
-    token = secrets.token_hex(16)
-    loop = asyncio.get_running_loop()
-    incoming = asyncio.Queue(maxsize=256)
-    output_lock = asyncio.Lock()
+def wait_answer(token, timeout=30):
+    """The GUI's answer, or None on Ctrl-C. The GUI opens an SSH forward
+    first (ssh -L, at most 12 seconds)."""
     pending = bytearray()
-    channels = {}
-    tasks = set()
-    # The GUI answers the hello with compress=zlib when it can inflate: the
-    # data to it then goes zlib-compressed (one stream per channel), about
-    # three times smaller for terminal history on a slow SSH link.
-    compress = False
-
-    async def emit(message):
-        message['token'] = token
-        packet = b'\x1bP+r' + json.dumps(message, separators=(',', ':')).encode() + b'\x1b\\'
-        def write_all():
-            view = memoryview(packet)
-            while view:
-                view = view[os.write(1, view):]
-        async with output_lock:
-            await loop.run_in_executor(None, write_all)
-
-    def read_input():
-        try:
-            data = os.read(0, 65536)
-            if not data:
-                loop.remove_reader(0)
-                incoming.put_nowait(None)
-                return
-            if b'\x03' in data:
-                incoming.put_nowait({'type': 'request_detach', 'token': token})
-                return
-            pending.extend(data)
-            if len(pending) > 1024*1024:
-                raise ValueError('oversized bridge input')
-            while b'\n' in pending:
-                line, _, rest = pending.partition(b'\n')
-                pending[:] = rest
-                message = json.loads(line)
-                if message.get('token') == token:
-                    incoming.put_nowait(message)
-        except Exception:
-            loop.remove_reader(0)
-            if not incoming.full(): incoming.put_nowait(None)
-
-    async def open_socket(channel):
-        writer = None
-        try:
-            reader, writer = await asyncio.open_unix_connection(socket)
-            channels[channel] = writer
-            await emit({'type': 'opened', 'id': channel})
-            deflate = zlib.compressobj(1) if compress else None
-            while data := await reader.read(32*1024):
-                if deflate:
-                    data = deflate.compress(data) + deflate.flush(zlib.Z_SYNC_FLUSH)
-                    await emit({'type': 'data', 'id': channel, 'z': 1, 'data': base64.b64encode(data).decode()})
-                else:
-                    await emit({'type': 'data', 'id': channel, 'data': base64.b64encode(data).decode()})
-        except (OSError, ConnectionError):
-            pass
-        finally:
-            channels.pop(channel, None)
-            if writer: writer.close()
-            await emit({'type': 'closed', 'id': channel})
-
-    loop.add_reader(0, read_input)
-    opening = {}
-    try:
-        await emit({'type': 'hello', 'version': 1, 'session': session, 'pid': os.getpid(), 'endpoint': 'unix://' + socket, 'cwd': os.getcwd(), 'remote': bool(os.getenv('SSH_CONNECTION') or os.getenv('PROMPT_PURE_SSH_CONNECTION')), 'independent': independent, 'compress': ['zlib']})
-        first = True
-        while True:
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([0], [], [], left)[0]:
+            raise RuntimeError('no answer from WezTerm; run tm in the WezTerm Rex build')
+        data = os.read(0, 65536)
+        if not data:
+            raise RuntimeError('the terminal closed')
+        if b'\x03' in data:
+            return None
+        pending.extend(data)
+        if len(pending) > 1024*1024:
+            raise ValueError('oversized answer from WezTerm')
+        while b'\n' in pending:
+            line, _, rest = pending.partition(b'\n')
+            pending[:] = rest
             try:
-                message = await asyncio.wait_for(incoming.get(), 15 if first else None)
-            except asyncio.TimeoutError:
-                raise RuntimeError('no WezTerm Rex attachment response; launch the custom WezTerm build first')
-            first = False
-            if message is None or message['type'] == 'detach': break
-            if message['type'] == 'request_detach':
-                await emit({'type': 'bye'})
+                message = json.loads(line)
+            except ValueError:
                 continue
-            if message['type'] == 'attached':
-                compress = message.get('compress') == 'zlib'
-                continue
-            channel = message.get('id')
-            if not isinstance(channel, int) or channel < 1: continue
-            kind = message['type']
-            if kind == 'open':
-                if channel in opening or len(opening) >= 256: continue
-                task = asyncio.create_task(open_socket(channel))
-                opening[channel] = task
-                tasks.add(task)
-                task.add_done_callback(tasks.discard)
-                task.add_done_callback(lambda done, channel=channel: opening.pop(channel, None) if opening.get(channel) is done else None)
-            elif kind == 'data':
-                # An open is immediately followed by the HTTP upgrade bytes;
-                # wait for its Unix connect without delaying other channels.
-                for _ in range(1000):
-                    if channel in channels or channel not in opening or opening[channel].done(): break
-                    await asyncio.sleep(.001)
-                writer = channels.get(channel)
-                if writer:
-                    encoded = message.get('data', '')
-                    if len(encoded) > 65536: raise ValueError('oversized bridge data')
-                    writer.write(base64.b64decode(encoded, validate=True))
-                    await writer.drain()
-            elif kind == 'close':
-                task = opening.pop(channel, None)
-                if task: task.cancel()
-    finally:
-        loop.remove_reader(0)
-        for task in list(tasks): task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        for writer in list(channels.values()): writer.close()
-        await emit({'type': 'bye'})
+            if isinstance(message, dict) and message.get('token') == token:
+                return message
 
 
 if __name__ == '__main__':
