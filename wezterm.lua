@@ -124,6 +124,8 @@ config.keys = {
   }, -- Or Clipboard depending on the setting
   -- OpenUrl
   { key = "x", mods = "SHIFT|CTRL", action = openUrl },
+  -- Ctrl-Shift-R: atuin history search in zsh (bound to ESC R there)
+  { key = "R", mods = "CTRL|SHIFT", action = act.SendString("\x1bR") },
   -- Quit
   { key = "q", mods = "CMD",        action = act.QuitApplication },
 

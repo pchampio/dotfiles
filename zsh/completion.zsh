@@ -61,6 +61,10 @@ atuin-setup() {
   eval "$(atuin init zsh)"
   ! hash atuin && return
 
+  # Keep zsh's own history for the grey autosuggestion (atuin init puts itself first)
+  ZSH_AUTOSUGGEST_STRATEGY=(${ZSH_AUTOSUGGEST_STRATEGY:#atuin})
+  (( ${#ZSH_AUTOSUGGEST_STRATEGY} )) || ZSH_AUTOSUGGEST_STRATEGY=(history)
+
 
   # Commands to ignore entirely (even with args)
   local ignore_full=(q less clear exit)
@@ -143,6 +147,8 @@ atuin-setup() {
     return $ret
   }
   zle -N fzf-atuin-history-widget
-  bindkey '^R' fzf-atuin-history-widget
+  # Ctrl-R stays fzf's zsh-history widget; atuin search is on Ctrl-Shift-R
+  # (WezTerm sends ESC R for Ctrl-Shift-R, see wezterm.lua)
+  bindkey '^[R' fzf-atuin-history-widget
 }
 
