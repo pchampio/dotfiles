@@ -74,6 +74,10 @@ zstyle :prompt:pure:prompt:success color green
 hash fzf && source <(fzf --zsh)
 export FZF_DEFAULT_COMMAND='rg --files --follow --glob "!{.git,.svn,node_modules,bower_components}"'
 export FZF_DEFAULT_OPTS='--bind ctrl-j:down,ctrl-k:up,alt-j:down,alt-k:up,tab:down,ctrl-z:toggle'
+# Ctrl-T: files + dirs (hidden, follow symlinks), most recently modified first
+export FZF_CTRL_T_COMMAND="find -L . -mindepth 1 \\( -name .git -o -name .svn -o -name node_modules -o -name bower_components \\) -prune -o -printf '%T@\\t%P\\n' 2>/dev/null | sort -rn | cut -f2-"
+# keep the mtime order among equally scored matches when typing a query
+export FZF_CTRL_T_OPTS='--tiebreak=index'
 
 # Dart
 export DART_SDK="/opt/flutter/bin/cache/dart-sdk/bin"
