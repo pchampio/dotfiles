@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Store zsh/ai prompt history, reusable commands, and tool preferences in Atuin."""
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def atuin(*args):
+    return subprocess.run(['atuin', 'scripts', *args], capture_output=True, text=True)
+
+
+PROMPT_NAMESPACE = 'zsh-ai-prompts'
+
+
+def write_turn(key, parent, suggestions=()):
+    data = json.dumps(dict(parent=parent, suggestions=suggestions), ensure_ascii=False)
+    subprocess.run(['atuin', 'kv', 'set', '-n', PROMPT_NAMESPACE, '-k', key],
+                   input=data, text=True, stdout=subprocess.DEVNULL, check=True)
+
+
+def record_prompt(line, parent=''):
+    prompt = line.strip()[1:-1].strip()
+    if prompt:
+        key = f'{time.time_ns():020d} {json.dumps(prompt, ensure_ascii=False)}'
+        write_turn(key, parent)
+        print(key)
+
+
+def saved_prompts():
+    scripts = atuin('list')
+    for key, description in re.findall(
+            r'^- (zsh-ai-[a-f0-9]{24}) \[tags: zsh-ai\]\n  Description: ([^\n]+)',
+            scripts.stdout, re.M):
+        yield key, description.replace(' Notes: ', ' # ', 1)
+
+
+def prompt_history(entries=False):
+    records = subprocess.run(['atuin', 'kv', 'list', '-n', PROMPT_NAMESPACE],
+                             capture_output=True, text=True, check=True)
+    seen = set()
+
+    def emit(key, date, prompt):
+        row = f'{key}\t{date}\t{prompt}' if entries else prompt
+        sys.stdout.buffer.write(row.encode('utf-8') + b'\0')
+        seen.add(prompt)
+
+    for key in sorted(records.stdout.split('\n'), reverse=True):
+        stamp, _, encoded = key.partition(' ')
+        if stamp.isdigit():
+            try:
+                prompt = json.loads(encoded)
+                date = datetime.fromtimestamp(int(stamp) // 10**9).strftime('%Y-%m-%d %H:%M')
+            except (ValueError, OverflowError, OSError):
+                continue
+            if isinstance(prompt, str) and prompt and (entries or prompt not in seen):
+                emit(key, date, prompt)
+    for key, prompt in saved_prompts():
+        if prompt not in seen:
+            emit(key, 'saved script', prompt)
+
+
+def read_turn(key):
+    if key.startswith('zsh-ai-'):
+        return {}
+    result = subprocess.run(['atuin', 'kv', 'get', '-n', PROMPT_NAMESPACE, key],
+                            capture_output=True, text=True, check=True)
+    return json.loads(result.stdout) if result.stdout.strip() else {}
+
+
+def conversation(key, requests_path=None):
+    turns = []
+    visited = set()
+    while key and key not in visited:
+        visited.add(key)
+        turn = read_turn(key)
+        if key.startswith('zsh-ai-'):
+            prompt = dict(saved_prompts())[key]
+        else:
+            prompt = json.loads(key.split(' ', 1)[1])
+        commands = turn.get('suggestions', [])
+        if not turn:  # Older history can still have an exact saved command.
+            scripts = [key] if key.startswith('zsh-ai-') else [
+                name for name, description in saved_prompts() if description == prompt]
+            for name in scripts:
+                result = atuin('get', '--script', name)
+                if result.returncode == 0:
+                    commands.append(result.stdout.partition('\n')[2].strip())
+        turns.append(dict(request=prompt, suggestions=commands))
+        key = turn.get('parent', '')
+    turns.reverse()
+    if requests_path:
+        Path(requests_path).write_text('\n'.join(t['request'] for t in turns), encoding='utf-8')
+    for turn in turns:
+        print(json.dumps(turn, ensure_ascii=False))
+
+
+def script_name(prompt, cmd):
+    digest = hashlib.sha256((prompt + '\0' + cmd).encode()).hexdigest()[:24]
+    return 'zsh-ai-' + digest
+
+
+def save(prompt, cmd):
+    name = script_name(prompt, cmd)
+    if atuin('get', '--script', name).returncode == 0:
+        return
+    with tempfile.NamedTemporaryFile(mode='w+', encoding='utf-8') as script:
+        script.write(cmd + '\n')
+        script.flush()
+        result = atuin('new', name, '--description', prompt.replace('\n', ' '),
+                       '--tags', 'zsh-ai', '--shebang', '/usr/bin/env -S zsh -i',
+                       '--script', script.name, '--no-edit')
+        if result.returncode:
+            sys.exit(result.stderr.strip())
+
+
+def interrupted(prompt, cmd):
+    name = script_name(prompt, cmd)
+    if atuin('get', '--script', name).returncode == 0:
+        return
+    state = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
+    asked = state / 'zsh-ai' / 'asked'
+    asked.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open('/dev/tty', 'r', encoding='utf-8') as keyboard:
+        try:
+            # Claim before displaying, including across simultaneous shells.
+            (asked / name).touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            return
+        print('Useful enough to save to Atuin? [y/N] ', end='', file=sys.stderr, flush=True)
+        try:
+            answer = keyboard.readline().strip().casefold()
+        except KeyboardInterrupt:
+            print(file=sys.stderr)
+            return
+        if answer in ('y', 'yes'):
+            save(prompt, cmd)
+
+
+def tokens(text):
+    return set(re.findall(r'\w+', text.casefold())) - {
+        'a', 'an', 'the', 'in', 'to', 'and', 'of', 'for', 'with', 'my', 'me', 'here', 'this'}
+
+
+def recall(prompt, index_path=None, catalog_path=None):
+    result = atuin('list')
+    if result.returncode:
+        return
+    if catalog_path:
+        profiles = re.findall(r'^- zsh-ai-prompt-([a-zA-Z0-9][a-zA-Z0-9_.+-]*)(?: \[tags: [^\n]*\])?\n(?:  Description: ([^\n]*))?',
+                              result.stdout, re.M)
+        Path(catalog_path).write_text(''.join(f'{name}\t{desc}\n' for name, desc in profiles), encoding='utf-8')
+    query = tokens(prompt)
+    matches = []
+    for name, description in re.findall(
+            r'^- (zsh-ai-[a-f0-9]{24}) \[tags: zsh-ai\]\n  Description: ([^\n]+)',
+            result.stdout, re.M):
+        words = tokens(description)
+        common = query & words
+        if common:
+            matches.append((len(common) / len(query | words), name, description))
+    sources = []
+    for _, name, description in sorted(matches, reverse=True)[:3]:
+        result = atuin('get', '--script', name)
+        if result.returncode == 0:
+            body = result.stdout.partition('\n')[2].strip()
+            if not body or '\n' in body:
+                continue
+            sources.append(name + '\t' + body)
+            print(json.dumps(dict(script=name, prompt=description[:800], command=body[:2400]), ensure_ascii=False))
+    if index_path:
+        Path(index_path).write_text(''.join(line + '\n' for line in sources), encoding='utf-8')
+
+
+if __name__ == '__main__':
+    if sys.argv[1] == 'record-prompt':
+        record_prompt(*sys.argv[2:])
+    elif sys.argv[1] == 'finish-prompt':
+        write_turn(sys.argv[2], sys.argv[3], sys.argv[4:])
+    elif sys.argv[1] == 'parent':
+        print(read_turn(sys.argv[2]).get('parent', ''))
+    elif sys.argv[1] == 'conversation':
+        conversation(*sys.argv[2:])
+    elif sys.argv[1] == 'prompts':
+        prompt_history('--entries' in sys.argv[2:])
+    elif sys.argv[1] == 'save':
+        save(*sys.argv[2:])
+    elif sys.argv[1] == 'interrupted':
+        interrupted(*sys.argv[2:])
+    elif sys.argv[1] == 'tool-prompt':
+        result = atuin('get', '--script', 'zsh-ai-prompt-' + sys.argv[2])
+        if result.returncode:
+            sys.exit(result.returncode)
+        body = result.stdout.partition('\n')[2]
+        print(re.sub(r'^# ?', '', body, flags=re.M).strip())
+    elif sys.argv[1] == 'recall':
+        recall(*sys.argv[2:])

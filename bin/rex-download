@@ -4,7 +4,7 @@
   rex-download FILE...
 
 In a Rex pane, rexterm fetches each file through the Rex server
-(download_begin) and says where it put it.
+and shows progress in the right status bar. Click Done to reveal the files.
 """
 import base64, json, os, sys, uuid
 
@@ -19,7 +19,6 @@ def main():
     seq = '\033]1337;SetUserVar=WEZTERM_DOWNLOAD=%s\007' % value
     with open('/dev/tty', 'w') as tty:
         tty.write(seq)
-    print('rex-download: asked rexterm for %d file(s); they go to its /tmp' % len(paths))
     return 0
 
 sys.exit(main())

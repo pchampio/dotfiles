@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Read the failed command's visible output without changing its terminal FDs."""
+from collections import deque
+import os
+import subprocess
+import sys
+
+
+def main(command):
+    env = os.environ
+    if '\n' in command:
+        return
+    if env.get('TMUX') and env.get('TMUX_PANE'):
+        args = ['tmux', 'capture-pane', '-pJ', '-S', '-100', '-t', env['TMUX_PANE']]
+    elif env.get('REX_BLOCK') and env.get('REX_SESSION'):
+        args = ['rex', '--autostart=false', '--timeout', '2s', 'capture', '--trim', '--unwrap',
+                '-s', env['REX_SESSION'], '-b', env['REX_BLOCK']]
+    elif env.get('WEZTERM_PANE'):
+        args = ['wezterm', 'cli', 'get-text', '--pane-id', env['WEZTERM_PANE'], '--start-line', '-100']
+    else:
+        return
+
+    found = False
+    tail = deque(maxlen=32)
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, errors='replace') as proc:
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line.endswith(command):
+                found = True
+                tail.clear()
+            elif found and line:
+                tail.append(line[-2048:])
+        if proc.wait() == 0 and found:
+            print('\n'.join(tail)[-4096:])
+
+
+if __name__ == '__main__':
+    main(sys.argv[1])

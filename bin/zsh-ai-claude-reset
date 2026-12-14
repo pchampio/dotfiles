@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Read a Claude diagnostic on stdin and print its quota reset as Unix time."""
+import calendar
+from datetime import datetime, timedelta
+import re
+import sys
+import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+QUOTA = re.compile(
+    r"\b(?:hit|reached|exceeded) (?:your |the |its |an? )*(?:(?:weekly|daily|monthly|session|usage|rate|plan|spending) )*limit\b"
+    r"|\b(?:usage|rate|weekly|daily|session)[ _-]limit(?:ed| exceeded| reached|_error)?\b"
+    r"|\bquota (?:has been )?exceeded\b|\btoo many requests\b"
+    r"|\b(?:http(?:/\d(?:\.\d)?)?|(?:api )?error|status(?: code)?)[: ]+429\b", re.I)
+RESET = re.compile(
+    r"\bresets?\s+(?:at\s+|on\s+)?(?:(?P<month>[A-Za-z]+)\s+(?P<day>\d{1,2}),?\s+)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<period>[ap]m)?"
+    r"(?:\s*\((?P<zone>[^)]+)\))?", re.I)
+
+
+def reset_time(message, now):
+    if not QUOTA.search(message):
+        return None
+    retry = re.search(r'\b(?:retry-after:\s*|(?:resets? in|retry in|try again in)\s+)'
+                      r'(\d+)\s*(seconds?|minutes?|hours?|days?|[smhd])?\b', message, re.I)
+    if retry:
+        unit = (retry[2] or 's')[0].lower()
+        return now + max(1, int(retry[1]) * {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[unit])
+    match = RESET.search(message)
+    if match:
+        try:
+            zone = ZoneInfo(match['zone']) if match['zone'] else None
+            current = datetime.fromtimestamp(now, zone)
+            hour = int(match['hour'])
+            if match['period']:
+                if not 1 <= hour <= 12:
+                    raise ValueError('invalid 12-hour time')
+                hour = hour % 12 + (12 if match['period'].lower() == 'pm' else 0)
+            target = current.replace(hour=hour, minute=int(match['minute'] or 0), second=0, microsecond=0)
+            if match['month']:
+                month = list(calendar.month_abbr).index(match['month'][:3].title())
+                target = target.replace(month=month, day=int(match['day']))
+                if target < current and target.month < current.month:
+                    target = target.replace(year=current.year + 1)
+            elif target < current:
+                target += timedelta(days=1)
+            return max(now + 1, int(target.timestamp()))
+        except (ValueError, KeyError, ZoneInfoNotFoundError):
+            pass
+    # A quota response without a usable deadline merits a short retry interval.
+    return now + 15 * 60
+
+
+if __name__ == '__main__':
+    text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', sys.stdin.read())
+    deadline = reset_time(text, int(time.time()))
+    if deadline is None:
+        sys.exit(1)
+    print(deadline)

@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Describe local media inputs for a zsh/ai request."""
+import itertools, json, sys, tarfile
+from pathlib import Path
+
+MEDIA = {'.mp2', '.mp3', '.mp4', '.m4a', '.mkv', '.webm', '.wav', '.opus', '.flac', '.ogg', '.aac', '.mov'}
+SUBTITLES = {'.srt', '.vtt', '.ass', '.ssa', '.lrc', '.sub', '.ttml'}
+
+
+def describe_request(request):
+    """Bounded file/schema hints for the suggestion agent, including quoted paths."""
+    import shlex
+    try:
+        words = shlex.split(request)
+    except ValueError:
+        words = request.split()
+    roots = []
+    explicit = set()
+    for word in words:
+        path = Path(word.rstrip(',:')).expanduser()
+        if path.is_file():
+            explicit.add(path.absolute())
+            path = path.parent
+        if path.is_dir() and path.absolute() not in roots:
+            roots.append(path.absolute())
+    for root in (roots or [Path.cwd()])[:3]:
+        def shape(obj, depth=0):
+            if depth >= 7:
+                return type(obj).__name__
+            if isinstance(obj, dict):
+                return {k: shape(v, depth+1) for k, v in itertools.islice(obj.items(), 16)}
+            if isinstance(obj, list):
+                return [shape(obj[0], depth+1)] if obj else []
+            return type(obj).__name__
+
+        files = []
+        for path in itertools.islice(root.iterdir(), 256):
+            suffix = path.suffix.lower()
+            if path.is_dir():
+                try:
+                    sample = [item.name for item in itertools.islice(path.iterdir(), 12)
+                              if item.suffix.lower() == '.png']
+                except OSError:
+                    continue
+                if sample:
+                    files.append({'directory': path.name, 'images': sample[:3]})
+                continue
+            if suffix not in MEDIA | SUBTITLES | {'.jsonl', '.ndjson', '.tsv', '.csv', '.json', '.tar', '.png'}:
+                continue
+            entry = {'file': path.name}
+            if path.is_file():
+                try:
+                    if suffix in ('.jsonl', '.ndjson'):
+                        # Some streams end with a different record type. Report
+                        # its shape too so adapters can filter heterogeneous rows.
+                        with path.open('rb') as lines:
+                            first = lines.readline(8192)
+                            entry['schema'] = shape(json.loads(first))
+                            lines.seek(max(0, path.stat().st_size - 8192))
+                            tail = lines.read(8192).rstrip().splitlines()
+                        if tail:
+                            last_schema = shape(json.loads(tail[-1]))
+                            if last_schema != entry['schema']:
+                                entry['last_row_schema'] = last_schema
+                    elif suffix == '.json' and path.stat().st_size <= 4 * 1024 * 1024:
+                        entry['schema'] = shape(json.loads(path.read_text(encoding='utf-8-sig')))
+                    elif suffix == '.tar':
+                        with tarfile.open(path, 'r|*') as tar:
+                            entry['members'] = [m.name for m in itertools.islice(tar, 4)]
+                    elif suffix in ('.tsv', '.csv') and path in explicit:
+                        with path.open(encoding='utf-8-sig') as lines:
+                            entry['first_line'] = lines.readline(180).rstrip()
+                except (ValueError, OSError, tarfile.TarError):
+                    pass
+            files.append(entry)
+            if len(files) == 40:
+                break
+        print(json.dumps({'directory': str(root), 'files': files}, ensure_ascii=False)[:12000])
+
+
+if __name__ == "__main__":
+    describe_request(sys.argv[1])

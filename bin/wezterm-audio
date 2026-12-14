@@ -1,15 +1,35 @@
 #!/usr/bin/env python3
-"""Play audio files on the machine that runs WezTerm, from a shell inside it.
+r"""Play audio files on the machine that runs WezTerm, from a shell inside it.
 
 Meant for SSH and Rex sessions: the sound travels in the terminal
 stream as OSC 7377 escape sequences. Only Python 3 and ffmpeg (to decode) are
-needed where this runs; copy the script to remote hosts as is.
+needed where this runs; copy wezterm-audio and audio_captions.py for caption playback.
 
-  wezterm-audio FILE...
+  audio FILE... | audio DIRECTORY | audio FILE "START --> END"
+  audio FILE --captions 'captions.at(1.5, "Hello", end=4, box=True)'
+  audio FILE --captions display.py
+
+--captions runs your Python program once before playback. Read any sources
+in Python and emit timed text or PNG cues. captions.root is the directory of
+the media file (the working directory for URLs). Path and json are available.
+
+  captions.at(start, text, end=end, image=png, label="English", box=True)
+  captions.window(before=2, after=1)           # counts of cues
+  captions.window(before=2, after=2, unit="seconds")
+
+Only start is required. Times are audio seconds or HH:MM:SS. An omitted end
+lasts until the next cue with the same label. image accepts PNG bytes, a path
+relative to captions.root, or "archive.tar!member". box=True groups cues with the same label in one fixed panel.
+Surrounding cues are dimmed. Supply words=[(start, end, word), ...] in absolute
+audio seconds to underline the currently spoken word in the active cue.
+For standard subtitles the script runner provides subtitles(path), an iterator
+of (start, end, text) decoded by FFmpeg. audio DIR discovers standard subtitle
+sidecars alongside a single media file.
 
 Keys (mpv defaults):
   SPACE, p        pause / play          q, Ctrl-C  quit
   LEFT / RIGHT    seek -5 / +5 s        DOWN / UP  seek -1 / +1 min
+  SHIFT+LEFT / SHIFT+RIGHT  seek -0.1 / +0.1 s
   PGDWN / PGUP    seek -10 / +10 min    HOME       restart the file
   [ / ]           speed -10% / +10%     { / }      halve / double speed
   BACKSPACE       reset speed           9 / 0      volume -2 / +2
@@ -17,6 +37,8 @@ Keys (mpv defaults):
   < / >           previous / next file  ENTER      next file
   o, i            show position / file information
 """
+import argparse, contextlib, itertools, json, math, re, shutil, tarfile, unicodedata
+from pathlib import Path
 import array, base64, os, select, signal, subprocess, sys, termios, threading, time, tty
 
 RATE, CHANNELS, FRAME = 48000, 2, 4          # s16le stereo
@@ -52,12 +74,271 @@ def atempo(speed):
     return ','.join('atempo=%.6f' % p for p in parts)
 
 
+MEDIA = {'.mp2', '.mp3', '.mp4', '.m4a', '.mkv', '.webm', '.wav', '.opus', '.flac', '.ogg', '.aac', '.mov'}
+
+
+def printable(text):
+    return ''.join(c if c.isprintable() else ' ' for c in text)
+
+
+def cell_width(char):
+    return 0 if unicodedata.combining(char) else 1 + (unicodedata.east_asian_width(char) in 'WF')
+
+
+def wrap_cells(text, width):
+    lines, line, used = [], '', 0
+    for char in printable(text):
+        cells = cell_width(char)
+        if cells > width:
+            char, cells = '…', 1
+        if line and used + cells > width:
+            # Keep every character for word-span offsets, including spaces.
+            split = line.rfind(' ') + 1
+            if line[:split].strip() and char != ' ' and sum(map(cell_width, line[split:])) + cells <= width:
+                lines.append(line[:split])
+                line = line[split:]
+                used = sum(map(cell_width, line))
+            else:
+                lines.append(line)
+                line, used = '', 0
+        line += char
+        used += cells
+    return lines + [line]
+
+
+ROLES = ('prev', 'now', 'next')
+
+
+def distribute(wants, available, priority):
+    """Give each lane a row per round, stopping at its desired height."""
+    sizes = [0] * len(wants)
+    while available:
+        pending = [i for i in priority if sizes[i] < wants[i]]
+        if not pending:
+            break
+        for i in pending[:available]:
+            sizes[i] += 1
+            available -= 1
+    return sizes
+
+
+def peak(times, span):
+    """Maximum number of timestamps in any interval of this length."""
+    times = sorted(times)
+    left = count = 0
+    for right, t in enumerate(times):
+        while times[left] < t - span:
+            left += 1
+        count = max(count, right - left + 1)
+    return count
+
+
+def caption_lines(cue, prefix, width, height):
+    """Style after wrapping so ANSI escapes never consume terminal cells."""
+    lines = wrap_cells(prefix + cue.text, width)
+    first = 0
+    if cue.span:
+        lo, hi = cue.span
+        offset = -len(prefix)
+        for j, line in enumerate(lines):
+            a, b = max(0, lo-offset), min(len(line), hi-offset)
+            offset += len(line)
+            if a < b:
+                lines[j] = line[:a] + '\x1b[4m' + line[a:b] + '\x1b[24m' + line[b:]
+                first = max(0, j - height + 1)
+    for line in lines[first:first+height]:
+        yield '\x1b[2m' + line + '\x1b[22m' if cue.role != 'now' else line
+
+
+class CaptionPanel:
+    def __init__(self, track, boxed, width, captions):
+        self.key = track.name, boxed
+        self.occupants = {}
+        self.width = width
+        self.frame = boxed and width >= 5
+        self.inner = width - 2 if self.frame else width
+        starts, ends, events = [], [], []
+        self.line_height = 1
+        for cue, end in zip(track.cues, track.ends):
+            start, _, text, image, box, _ = cue
+            if box != boxed:
+                continue
+            starts.append(start)
+            if math.isfinite(end):
+                ends.append(end)
+            if end > start:
+                events.extend(((start, 1), (end, -1)))
+            # Reserve enough room for the longest cue on this source at this width.
+            prefix = self.prefix('next', start)
+            lines = wrap_cells(prefix + text, self.inner)
+            self.line_height = max(self.line_height, len(lines) + (3 if image else 0))
+        active = max(itertools.accumulate(delta for _, delta in sorted(events)), default=0)
+        if captions.window_unit == 'seconds':
+            before = peak(ends, captions.before) if captions.before else 0
+            after = peak(starts, captions.after) if captions.after else 0
+        else:
+            before, after = min(len(ends), captions.before), min(len(starts), captions.after)
+        self.slots = [before, max(1, active), after]
+        self.wanted = sum(self.slots) * self.line_height + (2 if self.frame else 0)
+
+    def prefix(self, role, start):
+        source = '' if self.frame else f'{self.key[0]}  '
+        return f'{source}{role:4}  {clock(start)}  '
+
+    def render(self, cues, top, height, rows, images):
+        if not height:
+            return
+        frame = self.frame and height >= 3
+        inner = self.width - (2 if frame else 0)
+        if frame:
+            title = wrap_cells(f' {self.key[0]} ', inner)[0]
+            rows[top] = '┌' + title + '─' * (inner - sum(map(cell_width, title))) + '┐'
+            rows[top+height-1] = '└' + '─' * inner + '┘'
+            top += 1
+            height -= 2
+        wants = [count * self.line_height for count in self.slots]
+        heights = distribute(wants, height, (1, 0, 2))
+        for role, count, budget in zip(ROLES, self.slots, heights):
+            slots = min(count, budget)
+            if not slots:
+                continue
+            visible = [cue for cue in cues if cue.role == role]
+            visible = visible[-slots:] if role == 'prev' else visible[:slots]
+            # Keep cues that remain in this lane on the same terminal row.
+            prior = self.occupants.get(role, {})
+            assigned = {prior[c.index]: c for c in visible if c.index in prior}
+            free = [i for i in range(slots) if i not in assigned]
+            fresh = [c for c in visible if c.index not in prior]
+            if role == 'prev' and fresh:
+                free = free[-len(fresh):]
+            assigned.update(zip(free, fresh))
+            self.occupants[role] = {c.index: i for i, c in assigned.items()}
+            for i in range(slots):
+                size = budget // slots + (i < budget % slots)
+                cue = assigned.get(i)
+                content = [''] * size
+                if cue:
+                    prefix = self.prefix(role, cue.start)
+                    if self.frame and not frame:
+                        prefix = f'{cue.source}  {prefix}'
+                    image_height = min(3, max(1, size-1)) if cue.image else 0
+                    text_height = size - image_height
+                    for j, line in enumerate(caption_lines(cue, prefix, inner, text_height)):
+                        content[j] = line
+                    if image_height:
+                        images[top+text_height] = (cue.image, 2 if frame else 1, min(60, inner), image_height)
+                for j, line in enumerate(content):
+                    used = sum(map(cell_width, re.sub(r'\x1b\[\d+m', '', line)))
+                    padded = line + ' ' * (inner - used)
+                    rows[top+j] = '│' + padded + '│' if frame else padded
+                top += size
+
+
+class CaptionScreen:
+    def __init__(self, fd):
+        self.fd = fd
+        self.previous = None
+        self.geometry = None
+        self.rows = {}
+        self.images = {}
+        self.archives = contextlib.ExitStack()
+        self.tars = {}
+
+    def delete_images(self):
+        for y in self.images:
+            self.delete_image(y)
+        self.images.clear()
+
+    def delete_image(self, y):
+        ident = (os.getpid() + self.fd) * 256 + y
+        os.write(self.fd, b'\x1b_Ga=d,d=I,i=%d,q=2\x1b\\' % ident)
+
+    def png(self, ref):
+        if isinstance(ref, bytes):
+            data = ref
+        elif '!' in ref:
+            archive, member = ref.split('!', 1)
+            if archive not in self.tars:
+                self.tars[archive] = self.archives.enter_context(tarfile.open(archive))
+            tar = self.tars[archive]
+            info = tar.getmember(member)
+            if not info.isfile():
+                raise ValueError(f'not an image file: {ref}')
+            with tar.extractfile(info) as stream:
+                data = stream.read()
+        else:
+            data = Path(ref).read_bytes()
+        if not data.startswith(b'\x89PNG\r\n\x1a\n'):
+            raise ValueError('expected PNG image data')
+        return base64.b64encode(data)
+
+    def image(self, ref, ident, cols, rows):
+        data = self.png(ref)
+        header = b'a=T,f=100,i=%d,c=%d,r=%d,C=1,q=2,' % (ident, cols, rows)
+        for offset in range(0, len(data), 4096):
+            chunk = data[offset:offset+4096]
+            os.write(self.fd, b'\x1b_G' + header + b'm=%d;' % (offset+4096 < len(data)) + chunk + b'\x1b\\')
+            header = b''
+
+    def row(self, y, text, x=1):
+        os.write(self.fd, f'\x1b[{y};{x}H{text}'.encode())
+
+    def draw(self, player, tracks, captions):
+        position = player.position
+        cols, height = os.get_terminal_size(self.fd)
+        width = max(1, cols-1)
+        resized = self.geometry != (cols, height)
+        if resized:
+            self.geometry = cols, height
+            self.panels = [CaptionPanel(track, box, width, captions) for track in tracks
+                           for box in dict.fromkeys(cue[4] for cue in track.cues)]
+            self.heights = distribute([p.wanted for p in self.panels], max(0, height-1), range(len(self.panels)))
+        cues = [cue for track in tracks for cue in track.window(position, captions.before, captions.after,
+                                                                 unit=captions.window_unit, highlight=True)]
+        status = wrap_cells(player.status(), width)[0]
+        with player.lock:
+            if resized:
+                self.delete_images()
+                self.rows.clear()
+                os.write(self.fd, b'\x1b[2J')
+            if self.rows.get(1) != status:
+                self.row(1, '\x1b[K' + status)
+                self.rows[1] = status
+            if not resized and cues == self.previous:
+                return
+            self.previous = cues
+            rows, images = {}, {}
+            top = 2
+            for panel, size in zip(self.panels, self.heights):
+                visible = [c for c in cues if (c.source, c.box) == panel.key]
+                panel.render(visible, top, size, rows, images)
+                top += size
+            for y, placement in list(self.images.items()):
+                if images.get(y) != placement:
+                    self.delete_image(y)
+                    del self.images[y]
+            for y, line in rows.items():
+                if self.rows.get(y) != line:
+                    self.row(y, line)
+                    self.rows[y] = line
+            for y, placement in images.items():
+                if self.images.get(y) != placement:
+                    ref, x, cols, count = placement
+                    self.row(y, '', x)
+                    self.image(ref, (os.getpid() + self.fd) * 256 + y, cols, count)
+                    self.images[y] = placement
+
+
 class Player:
-    def __init__(self, files, out):
+    def __init__(self, files, out, start=0, end=None):
+        self.start, self.end = start, end
+        self.rc = 0
+        self.decoder = None
+        self.generation = 0
         self.files = files
         self.index = 0
         self.out = out
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.stream = os.getpid() & 0xffff
         self.speed = 1.0
         self.volume = 100
@@ -85,9 +366,9 @@ class Player:
     def load(self):
         self.path = self.files[self.index]
         self.length = duration(self.path)
-        self.position = 0.0
-        self.decoder = None
-        self.generation = 0
+        self.position = self.start
+        if self.end is not None:
+            self.length = min(self.length or self.end, self.end)
 
     def restart(self):
         """(Re)start decoding at self.position with the current speed."""
@@ -101,9 +382,12 @@ class Player:
             if self.paused or self.quit:
                 return
             self.open_stream()
+            filters = atempo(self.speed)
+            if self.end is not None:
+                filters = f'atrim=duration={max(0,self.end-self.position)},' + filters
             self.decoder = subprocess.Popen(
                 ['ffmpeg', '-loglevel', 'error', '-nostdin', '-ss', '%.3f' % self.position,
-                 '-i', self.path, '-vn', '-af', atempo(self.speed), '-f', 's16le',
+                 '-i', self.path, '-af', filters, '-vn', '-f', 's16le',
                  '-ac', str(CHANNELS), '-ar', str(RATE), '-'],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             threading.Thread(target=self.pump, args=(self.decoder, self.generation, self.stream),
@@ -137,10 +421,16 @@ class Player:
         with self.lock:
             if generation != self.generation:
                 return
+            if decoder.wait():
+                self.rc = 1
+                self.quit = True
+                return
             self.stop_stream(drain=True)
             self.decoder = None
         time.sleep(LEAD)
-        self.next_file(+1, finished=True)
+        with self.lock:
+            if generation == self.generation and not self.quit:
+                self.next_file(+1, finished=True)
 
     # --- controls ----------------------------------------------------------
     def say(self, text, seconds=1.5):
@@ -150,7 +440,7 @@ class Player:
         self.position = to if to is not None else self.position + delta
         if self.length:
             self.position = min(self.position, max(0.0, self.length - 0.05))
-        self.position = max(0.0, self.position)
+        self.position = max(self.start, self.position)
         self.restart()
 
     def set_speed(self, speed):
@@ -170,7 +460,10 @@ class Player:
         self.restart()
 
     def key(self, k):
-        if k in ('q', 'Q'):
+        if k == 'INT':
+            self.rc = 130
+            self.quit = True
+        elif k in ('q', 'Q'):
             self.quit = True
         elif k in (' ', 'p'):
             self.paused = not self.paused
@@ -179,6 +472,10 @@ class Player:
             self.seek(-5)
         elif k == 'RIGHT':
             self.seek(5)
+        elif k == 'SHIFT_LEFT':
+            self.seek(-0.1)
+        elif k == 'SHIFT_RIGHT':
+            self.seek(0.1)
         elif k == 'DOWN':
             self.seek(-60)
         elif k == 'UP':
@@ -217,8 +514,12 @@ class Player:
 
     def status(self):
         icon = '||' if self.paused else '>'
+        position = clock(self.position)
+        if self.paused:
+            seconds, tenth = divmod(round(self.position * 10), 10)
+            position = f'{clock(seconds)}.{tenth}'
         total = ' / ' + clock(self.length) if self.length else ''
-        line = '%s %s%s  x%.2f  vol %d%%%s' % (icon, clock(self.position), total, self.speed,
+        line = '%s %s%s  x%.2f  vol %d%%%s' % (icon, position, total, self.speed,
                                                self.volume, ' (muted)' if self.muted else '')
         if self.message and time.monotonic() < self.message_until:
             line += '   ' + self.message
@@ -226,40 +527,115 @@ class Player:
 
 
 KEYS = {b'\x1b[A': 'UP', b'\x1b[B': 'DOWN', b'\x1b[C': 'RIGHT', b'\x1b[D': 'LEFT',
+        b'\x1b[1;2D': 'SHIFT_LEFT', b'\x1b[1;2C': 'SHIFT_RIGHT',
         b'\x1bOA': 'UP', b'\x1bOB': 'DOWN', b'\x1bOC': 'RIGHT', b'\x1bOD': 'LEFT',
         b'\x1b[5~': 'PGUP', b'\x1b[6~': 'PGDWN', b'\x1b[H': 'HOME', b'\x1b[1~': 'HOME',
         b'\x1bOH': 'HOME', b'\x7f': 'BS', b'\x08': 'BS', b'\r': 'ENTER', b'\n': 'ENTER',
-        b'\x1b': 'ESC', b'\x03': 'q'}
+        b'\x1b': 'ESC', b'\x03': 'INT'}
 
 
-def read_keys(fd):
-    data = os.read(fd, 64)
-    keys = []
-    while data:
-        for seq in sorted(KEYS, key=len, reverse=True):
-            if data.startswith(seq):
-                keys.append(KEYS[seq])
-                data = data[len(seq):]
-                break
+def read_keys(fd, pending):
+    # SSH and key repeat can split an arrow sequence across reads.
+    pending.extend(os.read(fd, 64))
+    while pending:
+        size = 1
+        if pending[0] == 0x1b:
+            if len(pending) == 1:
+                return
+            if pending[1] in b'[O':
+                size = 2
+                while size < len(pending) and 0x20 <= pending[size] <= 0x3f:
+                    size += 1
+                if size == len(pending):
+                    return
+                if 0x40 <= pending[size] <= 0x7e:
+                    size += 1
+        seq = bytes(pending[:size])
+        del pending[:size]
+        if seq in KEYS:
+            yield KEYS[seq]
+        elif size == 1:
+            yield seq.decode('latin-1')
+
+
+SUBTITLES = {'.srt', '.vtt', '.ass', '.ssa', '.lrc', '.sub', '.ttml'}
+
+
+def subtitles(path):
+    # ffmpeg handles the subtitle formats. SRT is the interchange format.
+    result = subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(path),
+                             '-map', '0:s:0', '-f', 'srt', '-'], capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors='replace').strip())
+    for block in re.split(r'\n\s*\n', result.stdout.decode('utf-8-sig').replace('\r', '').strip()):
+        if block:
+            _, timing, *lines = block.splitlines()
+            start, end = timing.split(' --> ')
+            yield start, end.split()[0], ' '.join(lines)
+
+
+def configure(media, program, sidecars):
+    from audio_captions import Captions
+    captions = Captions(media)
+    if program is None:
+        for sidecar in sidecars:
+            for start, end, text in subtitles(sidecar):
+                captions.at(start, text, end=end, label=sidecar.name)
+    else:
+        scope = dict(__name__='__main__', captions=captions, Path=Path, json=json, subtitles=subtitles)
+        if program.endswith('.py'):
+            path = Path(program).expanduser().absolute()
+            scope['__file__'] = str(path)
+            sys.path.insert(0, str(path.parent))
+            try:
+                exec(compile(path.read_bytes(), str(path), 'exec'), scope)
+            finally:
+                sys.path.remove(str(path.parent))
         else:
-            if data[:1] == b'\x1b':
-                # Unknown escape sequence: drop it whole.
-                end = next((i for i in range(1, len(data)) if 0x40 <= data[i] <= 0x7e and i > 1), len(data) - 1)
-                data = data[end + 1:]
-            else:
-                keys.append(data[:1].decode('latin-1'))
-                data = data[1:]
-    return keys
+            exec(compile(program, '<captions>', 'exec'), scope)
+    return captions
 
 
 def main(argv):
-    if not argv or argv[0] in ('-h', '--help'):
+    if not argv:
         print(__doc__.strip())
         return 0
-    if subprocess.run(['sh', '-c', 'command -v ffmpeg'], stdout=subprocess.DEVNULL).returncode:
-        print('wezterm-audio: ffmpeg is needed to decode audio', file=sys.stderr)
-        return 1
-    missing = [f for f in argv if not os.path.exists(f) and '://' not in f]
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('files', nargs='+', metavar='FILE')
+    parser.add_argument('--captions', metavar='PYTHON', help='caption API program or .py file')
+    parser.add_argument('-b', action='store_true', help=argparse.SUPPRESS)
+    args = parser.parse_intermixed_args(argv)
+    if not shutil.which('ffmpeg'):
+        parser.error('ffmpeg is needed to decode audio')
+    files = args.files
+    start, end = 0, None
+    if len(files) == 2 and re.fullmatch(r'[0-9:.]+\s*-->\s*[0-9:.]+', files[1]):
+        from audio_captions import seconds
+        try:
+            start, end = map(seconds, files.pop().split('-->'))
+        except ValueError as exc:
+            parser.error(str(exc))
+        if end <= start:
+            parser.error('clip end must follow start')
+    directory = len(files) == 1 and Path(files[0]).is_dir()
+    entries = []
+    if directory:
+        entries = sorted(p.absolute() for p in Path(files[0]).iterdir() if p.is_file())
+        files = [str(p) for p in entries if p.suffix.lower() in MEDIA]
+        if len(files) != 1:
+            parser.error('specify the audio file when a directory contains zero or multiple media files')
+    timelines = []
+    if directory or args.captions is not None:
+        if len(files) != 1:
+            parser.error('captions apply to a single media file')
+        try:
+            captions = configure(files[0], args.captions, (p for p in entries if p.suffix.lower() in SUBTITLES))
+            timelines = list(captions.timelines())
+        except StopIteration:
+            parser.error('captions: StopIteration in caption code; next() received an empty iterator')
+        except Exception as exc:
+            parser.error(f'captions: {str(exc) or type(exc).__name__}')
+    missing = [f for f in files if not os.path.exists(f) and '://' not in f]
     if missing:
         print('wezterm-audio: no such file: ' + ', '.join(missing), file=sys.stderr)
         return 1
@@ -269,9 +645,16 @@ def main(argv):
         print('wezterm-audio: needs a terminal', file=sys.stderr)
         return 1
     saved = termios.tcgetattr(out)
-    player = Player(argv, out)
-    signal.signal(signal.SIGTERM, lambda *_: setattr(player, 'quit', True))
+    player = Player(files, out, start, end)
+    error = None
+    screen = CaptionScreen(out) if timelines else None
+    def terminate(signum, frame):
+        player.rc = 128 + signum
+        player.quit = True
+    signal.signal(signal.SIGTERM, terminate)
     try:
+        if screen:
+            os.write(out, b'\x1b[?1049h\x1b[?25l')
         tty.setcbreak(out)
         attrs = termios.tcgetattr(out)
         attrs[3] &= ~termios.ISIG  # Ctrl-C is a key (quit), as in mpv
@@ -279,25 +662,43 @@ def main(argv):
         player.say(os.path.basename(player.path), 3)
         player.restart()
         shown = None
+        pending_keys = bytearray()
         while not player.quit:
-            if select.select([out], [], [], 0.2)[0]:
-                for k in read_keys(out):
-                    player.key(k)
+            if select.select([out], [], [], 0.05 if screen else 0.2)[0]:
+                for k in read_keys(out, pending_keys):
+                    with player.lock:
+                        player.key(k)
                     if player.quit:
                         break
             line = player.status()
-            if line != shown:
-                os.write(out, b'\r\x1b[K' + line.encode())
+            if screen:
+                screen.draw(player, timelines, captions)
+            elif line != shown:
+                with player.lock:
+                    os.write(out, b'\r\x1b[K' + printable(line).encode())
                 shown = line
+    except (OSError, ValueError, KeyError, tarfile.TarError) as exc:
+        player.rc = 1
+        error = str(exc)
     finally:
         player.quit = True
-        player.generation += 1
-        if player.decoder:
-            player.decoder.kill()
-        player.stop_stream()
+        with player.lock:
+            player.generation += 1
+            if player.decoder:
+                player.decoder.kill()
+                player.decoder.wait()
+            player.stop_stream()
         termios.tcsetattr(out, termios.TCSANOW, saved)
-        os.write(out, b'\r\x1b[K')
-    return 0
+        if screen:
+            screen.delete_images()
+            screen.archives.close()
+            os.write(out, b'\x1b[?25h\x1b[?1049l')
+        else:
+            os.write(out, b'\r\x1b[K')
+        os.close(out)
+    if player.rc == 1:
+        print('wezterm-audio: ' + (error or 'audio decoder failed'), file=sys.stderr)
+    return player.rc
 
 
 if __name__ == '__main__':

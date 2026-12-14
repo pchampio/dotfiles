@@ -79,25 +79,10 @@ function nodeenv {
 # Play audio files (or one clipped range) on the desktop that runs rexterm:
 # wezterm-audio sends the sound through the terminal (OSC 7377), also over
 # SSH and Rex.
-#   audio FILE ["00:00:44.729 --> 00:00:53.509"]   (-b is accepted and ignored)
+#   audio FILE ["00:00:44.729 --> 00:00:53.509"]
+#   audio --help for caption providers, Python adapters and playback controls
 function audio {
-  local file="" range="" start="" end="" tmpfile=""
-  for arg in "$@"; do
-    if [ "$arg" = "-b" ]; then continue; fi
-    if [[ "$arg" =~ ^[0-9:.]+[[:space:]]*--\>[[:space:]]*[0-9:.]+$ ]]; then range="$arg"; continue; fi
-    [ -z "$file" ] && file="$arg"
-  done
-  [ -n "$file" ] || { echo "usage: audio FILE [START --> END]" >&2; return 2; }
-  if [ -n "$range" ]; then
-    start=$(echo "$range" | awk -F'-->' '{print $1}' | xargs)
-    end=$(echo "$range"   | awk -F'-->' '{print $2}' | xargs)
-    tmpfile=$(mktemp --suffix ".mp3")
-    ffmpeg -nostdin -y -i "$file" -ss "$start" -to "$end" -acodec mp3 "$tmpfile" &>/dev/null
-    file="$tmpfile"
-  fi
-  wezterm-audio "$file"
-  [ -n "$tmpfile" ] && \rm -f "$tmpfile"
-  return 0
+  wezterm-audio "$@"
 }
 
 # Show all 256 colors with color number

@@ -79,6 +79,12 @@ chmod 600 "$HOME"/.ssh/config
 fi
 
 
+# Seed the audio preferences once; subsequent edits live in Atuin.
+if ! "$HOME/.local/bin/atuin" scripts get --script zsh-ai-prompt-audio >/dev/null 2>&1; then
+  "$HOME/.local/bin/atuin" scripts new zsh-ai-prompt-audio --tags zsh-ai-prompt \
+    --description "Terminal audio playback with synchronized subtitles and images over SSH" \
+    --script "$dir/config/atuin/prompts/audio.sh" --no-edit
+fi
 $HOME/.local/bin/atuin gen-completions --shell zsh > ~/.oh-my-zsh/custom/completions/_atuin
 $HOME/.local/bin/rbw gen-completions zsh > ~/.oh-my-zsh/custom/completions/_rbw
 
