@@ -2,8 +2,8 @@
 # Coding agents (Claude Code, Codex) and the terminal:
 #   - Status hooks (bin/rex-agent-status): the state as OSC 7501, the tool and
 #     message as OSC 7777. The tab bar shows "Working", "Needs input", the tool.
-#   - Agent shells: inside a Rex session each tool command runs in its own Rex
-#     terminal (bin/rex-agent-shell). Outside Rex the commands run as before.
+#   - Agent shells: Claude wraps commands in Rex. Codex only runs selected
+#     commands through bin/rex-agent-shell via the explicit $rex-task skill.
 # Safe to run again. Remove with: install/agents --remove
 
 set -o errexit
@@ -70,6 +70,19 @@ else
   fi
   tell ln -sf "$dir/config/agents/codex-hooks.json" "$HOME/.codex/hooks.json"
   explain2 "Start codex once and accept the new hooks if it asks (/hooks)."
+fi
+
+skill="$HOME/.codex/skills/rex-task"
+target="$dir/config/agents/rex-task"
+if [ "$mode" = "--remove" ]; then
+  if [ "$(readlink "$skill" 2>/dev/null)" = "$target" ]; then
+    tell rm "$skill"
+  fi
+elif [ ! -e "$skill" ] && [ ! -L "$skill" ]; then
+  mkdir -p "$HOME/.codex/skills"
+  tell ln -s "$target" "$skill"
+elif [ "$(readlink "$skill" 2>/dev/null)" != "$target" ]; then
+  explain2 "Keeping existing skill at $skill"
 fi
 
 success "[AGENTS] Done"

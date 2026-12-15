@@ -27,6 +27,7 @@ import base64
 import json
 import os
 import sys
+import time
 
 LIMIT = 160
 # OSC 7501 app names (the stable program identifier).
@@ -149,6 +150,42 @@ def program_status(agent, state, kind, text, title):
     return '\033]7501;%s\033\\' % ':'.join(pairs)
 
 
+def codex_task_context(hook):
+    """Hand off only the Rex coordinates for an explicitly requested task."""
+    event = hook.get('hook_event_name')
+    if event not in ('PreToolUse', 'PostToolUse', 'SessionEnd'):
+        return
+    thread = hook.get('session_id') or os.environ.get('CODEX_THREAD_ID')
+    if not isinstance(thread, str) or not 1 <= len(thread) <= 128 or not all(
+            c.isascii() and (c.isalnum() or c in '-_') for c in thread):
+        return
+    directory = os.path.expanduser('~/.cache/rex-task')
+    path = os.path.join(directory, thread)
+    if event == 'SessionEnd':
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return
+    command = (hook.get('tool_input') or {}).get('command')
+    wrapper = '~/dotfiles/bin/rex-agent-shell --codex '
+    if not isinstance(command, str) or not command.lstrip().startswith((wrapper, os.path.expanduser(wrapper))):
+        return
+    if event == 'PostToolUse':
+        # The command itself may have no tty. Refresh even for short tasks
+        # that finish between two status updates.
+        return True
+    import tempfile
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    names = ('REX_SERVER', 'REX_SESSION', 'REX_BLOCK', 'REX_BIN_DIR')
+    context = {k: os.environ[k] for k in names if os.environ.get(k)}
+    if os.environ.get('REX_AGENT_SHELL') == '0':
+        context.clear()
+    with tempfile.NamedTemporaryFile(mode='w', dir=directory, delete=False) as file:
+        json.dump(context, file)
+    os.replace(file.name, path)
+
+
 def main():
     agent = sys.argv[1] if len(sys.argv) > 1 else 'agent'
     try:
@@ -158,6 +195,13 @@ def main():
     if not isinstance(hook, dict):
         hook = {}
     sequences = []
+    if agent == 'codex':
+        try:
+            if codex_task_context(hook):
+                payload = json.dumps({'event': 'end', 'time': time.time()})
+                sequences.append('\033]1337;SetUserVar=REX_AGENT_SHELL=%s\007' % b64(payload))
+        except (OSError, AttributeError):
+            pass
     reports = events(agent, hook)
     if reports and reports[0][0] != 'clear':
         reports.insert(0, ('agent', agent))

@@ -1,0 +1,6 @@
+interface:
+  display_name: "Rex task"
+  short_description: "Run one command in the RexTerm task panel"
+  default_prompt: "Use $rex-task for the requested command in RexTerm."
+policy:
+  allow_implicit_invocation: false

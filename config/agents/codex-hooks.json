@@ -31,15 +31,6 @@
             "timeout": 5
           }
         ]
-      },
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$HOME/dotfiles/bin/rex-agent-shell\" --hook codex",
-            "timeout": 5
-          }
-        ]
       }
     ],
     "PostToolUse": [

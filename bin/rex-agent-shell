@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """Run one tool command of a coding agent in its own Rex terminal.
 
-Claude Code and Codex run every shell command through this wrapper. Inside a
+Claude Code wraps tool calls. Codex opts in with the $rex-task skill. Inside a
 Rex session the command runs in a new terminal block of the Rex server. The
 block is detached: no window shows it until you open it from the agent
 button of the status bar. A finished command keeps its terminal for a while,
 with its exit status in the block label. The agent gets the same stdout, stderr and
 exit status as without the wrapper. To stop the command, close its terminal.
 
-Outside a Rex session, or on any problem, the wrapper runs the command
-directly: the agent works as before.
+Automatic wrappers fall back to local execution. Explicit --codex tasks
+report a launch failure so the caller never retries an uncertain command.
 
 Usage:
   rex-agent-shell 'COMMAND'                    Claude Code (CLAUDE_CODE_SHELL_PREFIX)
-  rex-agent-shell --agent NAME -- 'COMMAND'    Codex (PreToolUse hook)
-  rex-agent-shell --hook NAME                  Codex PreToolUse hook: rewrite the command on stdin
+  rex-agent-shell --agent NAME -- 'COMMAND'    explicit agent command
+  rex-agent-shell --codex 'COMMAND'            one explicit Codex task
   rex-agent-shell --child DIRECTORY            internal: the program of the new block
 
 Turn it off for one agent session with REX_AGENT_SHELL=0.
@@ -107,8 +107,9 @@ def rex(method, arguments, timeout=6):
     binary = os.path.join(os.environ.get('REX_BIN_DIR', ''), 'rex')
     if not os.path.exists(binary):
         binary = shutil.which('rex') or 'rex'
+    session = [] if method == 'target.resolve' else ['-s', os.environ['REX_SESSION']]
     reply = subprocess.run(
-        [binary, '--autostart=false', 'api', 'call', '-s', os.environ['REX_SESSION'], method, json.dumps(arguments)],
+        [binary, '--autostart=false', 'api', 'call', *session, method, json.dumps(arguments)],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if reply.returncode != 0:
         raise RuntimeError(reply.stderr.decode('utf-8', 'replace').strip() or 'rex api call failed')
@@ -126,15 +127,24 @@ def notify_gui(event, block):
         pass
 
 
-def wrapper(agent, command):
+def wrapper(agent, command, *, explicit=False):
     env = os.environ
-    inside_rex = env.get('REX_SERVER') and env.get('REX_SESSION') and env.get('REX_BLOCK')
+    inside_rex = env.get('REX_SERVER') and env.get('REX_BLOCK')
     if not inside_rex or env.get('REX_AGENT_SHELL') == '0' or env.get('REX_AGENT_SHELL_ACTIVE'):
+        if explicit:
+            sys.exit('Rex task unavailable in this shell.')
         run_directly(command, 'tool, not in Rex')
     log('tool, agent shell', command)
     directory = tempfile.mkdtemp(prefix='rex-agent-shell-')
     block = None
     try:
+        # Newer Rex terminals can move between sessions. They export the
+        # block ID, so resolve its current session only when starting a task.
+        if not env.get('REX_SESSION'):
+            result = rex('target.resolve', {'kinds': ['session'], 'queries': [env['REX_BLOCK']]})['results'][0]
+            if result.get('status') != 'resolved':
+                raise RuntimeError('No session for this Rex block')
+            env['REX_SESSION'] = result['target']['session_id']
         for name in ('out', 'err'):
             os.mkfifo(os.path.join(directory, name), 0o600)
         # Open the read ends first: the block's program must not wait for us.
@@ -154,6 +164,8 @@ def wrapper(agent, command):
                         'size': {'columns': 120, 'rows': 32}}})['block_id']
     except Exception as error:  # Any problem: the agent must still work.
         shutil.rmtree(directory, ignore_errors=True)
+        if explicit:
+            sys.exit('Rex task launch failed: %s' % error)
         if os.environ.get('REX_AGENT_SHELL_DEBUG'):
             sys.stderr.write('rex-agent-shell: %s\n' % error)
         run_directly(command)
@@ -199,6 +211,8 @@ def wrapper(agent, command):
                     pass
                 notify_gui('end', block)
                 shutil.rmtree(directory, ignore_errors=True)
+                if explicit:
+                    sys.exit('Rex task launch timed out. Check the task panel before retrying.')
                 run_directly(command)
     code = 143  # The terminal was closed before the command ended.
     for _ in range(20):
@@ -282,11 +296,12 @@ def keep_finished(job, code):
     the terminal (Stop in the panel) ends this at once."""
     block = os.environ.get('REX_BLOCK')
     parent = job['env'].get('REX_BLOCK', '')
-    if not block or not os.environ.get('REX_SESSION'):
-        return
-    for name in ('REX_BIN_DIR', 'REX_SERVER'):
+    # Detached task blocks may only inherit their own ID and the socket.
+    for name in ('REX_BIN_DIR', 'REX_SERVER', 'REX_SESSION'):
         if not os.environ.get(name) and job['env'].get(name):
             os.environ[name] = job['env'][name]
+    if not block or not os.environ.get('REX_SESSION'):
+        return
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, lambda *_: os._exit(0))
     try:
@@ -303,24 +318,31 @@ def keep_finished(job, code):
     time.sleep(KEEP_SECONDS)
 
 
-def codex_hook(agent):
-    """Codex PreToolUse hook: send the shell command through this wrapper."""
-    try:
-        hook = json.load(sys.stdin)
-        command = hook.get('tool_input', {}).get('command')
-    except (ValueError, AttributeError):
-        return
-    inside_rex = os.environ.get('REX_SERVER') and os.environ.get('REX_SESSION') and os.environ.get('REX_BLOCK')
-    if not isinstance(command, str) or not command.strip() or not inside_rex or os.environ.get('REX_AGENT_SHELL') == '0':
-        return
-    # Codex runs commands with a small environment (no REX_*, no TERM): pass
-    # the Rex variables of the agent's terminal in the command itself.
-    keep = ['REX_SERVER', 'REX_SESSION', 'REX_BLOCK', 'REX_BIN_DIR', 'REX_AGENT_SHELL_LOG', 'REX_AGENT_SHELL_DEBUG']
-    assignments = ['%s=%s' % (name, shlex.quote(os.environ[name])) for name in keep if os.environ.get(name)]
-    updated = ' '.join(['env'] + assignments + [shlex.quote(os.path.abspath(__file__)), '--agent', shlex.quote(agent), '--', shlex.quote(command)])
-    json.dump({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow',
-                                      'permissionDecisionReason': 'Run in an agent shell of the Rex session',
-                                      'updatedInput': {'command': updated}}}, sys.stdout)
+def codex_task(command):
+    """The Codex shell may omit REX_* even though its status hook has them."""
+    names = ('REX_SERVER', 'REX_BLOCK')
+    if not all(os.environ.get(key) for key in names):
+        thread = os.environ.get('CODEX_THREAD_ID') or os.environ.get('CODEX_SESSION_ID')
+        if thread and re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', thread):
+            path = os.path.expanduser('~/.cache/rex-task/' + thread)
+            try:
+                with open(path) as file:
+                    context = json.load(file)
+                    age = time.time() - os.fstat(file.fileno()).st_mtime
+                    if isinstance(context, dict) and 0 <= age < 120:
+                        # Keep coordinates from the same pane together. A
+                        # launcher may have exported an unrelated session.
+                        for name in (*names, 'REX_BIN_DIR', 'REX_SESSION'):
+                            value = context.get(name)
+                            if isinstance(value, str) and value:
+                                os.environ[name] = value
+                            else:
+                                os.environ.pop(name, None)
+            except (OSError, ValueError):
+                pass
+    if not all(os.environ.get(key) for key in names) or os.environ.get('REX_AGENT_SHELL') == '0':
+        sys.exit('No Rex task context. Run Codex in a Rex pane with its status hook enabled.')
+    return wrapper('codex', command, explicit=True)
 
 
 def main():
@@ -328,7 +350,12 @@ def main():
     if arguments[:1] == ['--child'] and len(arguments) == 2:
         return child(arguments[1])
     if arguments[:1] == ['--hook']:
-        return codex_hook(arguments[1] if len(arguments) > 1 else 'codex')
+        # Older Codex sessions may still have the removed rewrite hook loaded.
+        return
+    if arguments[:1] == ['--codex']:
+        if len(arguments) != 2 or not arguments[1].strip():
+            sys.exit('Expected one shell command after --codex')
+        return codex_task(arguments[1])
     agent = 'claude' if os.environ.get('CLAUDECODE') else 'agent'
     if arguments[:1] == ['--agent'] and len(arguments) >= 2:
         agent, arguments = arguments[1], arguments[2:]
