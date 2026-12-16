@@ -24,6 +24,7 @@ from pathlib import Path
 import secrets
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import termios
@@ -56,9 +57,9 @@ def main():
         return
     if args.session or args.independent or not chooser:
         attach(rex, args.session or 'main', args.independent)
-    name, independent = choose(rex.sessions())
+    name, independent, shown = choose(rex.sessions())
     if name:
-        attach(rex, name, independent)
+        attach(rex, name, independent, shown)
 
 
 def bundled(root):
@@ -140,12 +141,12 @@ class Rex:
 
 
 def choose(sessions):
-    """The legacy tm menu. Returns (session, independent), or (None, False)."""
+    """The legacy tm menu. Returns (session, independent, label), or (None, False, None)."""
     def label(s):
         return s.get('label') or s['session_id']
     visible = [s for s in sessions if not any(x in (s.get('label') or '') for x in HIDDEN_LABELS)]
     if not visible:
-        return 'Start', False
+        return 'Start', False, 'Start'
 
     def pick(title, items):
         print(title + '\n' + '-'*len(title))
@@ -161,13 +162,15 @@ def choose(sessions):
             print('Choose a listed number.')
     i = pick('Available Options', [label(s) for s in visible] + ['New Session', 'Independent attach'])
     if i < len(visible):
-        return visible[i]['session_id'], False
+        return visible[i]['session_id'], False, label(visible[i])
     if i == len(visible):
-        return input('Enter new session name: ').strip() or None, False
-    return sessions[pick('Available sessions', [label(s) for s in sessions])]['session_id'], True
+        name = input('Enter new session name: ').strip() or None
+        return name, False, name
+    chosen = sessions[pick('Available sessions', [label(s) for s in sessions])]
+    return chosen['session_id'], True, label(chosen)
 
 
-def attach(rex, session, independent):
+def attach(rex, session, independent, shown=None):
     """Ask the GUI to show the session, and wait for its answer: a JSON line
     on this terminal's input (attached, or failed with the reason)."""
     if not os.isatty(0) or not os.isatty(1):
@@ -198,6 +201,8 @@ def attach(rex, session, independent):
         sys.exit(1)
     if answer.get('type') != 'attached':
         sys.exit('tm: ' + str(answer.get('error') or answer))
+    print(f'tm: attached to session "{shown or session}" on {socket.gethostname()}'
+          + (' (independent)' if independent else '') + '.', flush=True)
     sys.exit(0)
 
 

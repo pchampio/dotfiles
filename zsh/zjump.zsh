@@ -1,3 +1,29 @@
+# j: the fast binary (github.com/pchampio/j, install/github_app j) when it is
+# installed, else the zsh version below. Its zsh integration is cached, and
+# made again when the binary changes (no process at shell start).
+if (( $+commands[j] )); then
+  _j_init=${XDG_CACHE_HOME:-$HOME/.cache}/j-init.zsh
+  if [[ ! -s $_j_init || $commands[j] -nt $_j_init ]]; then
+    mkdir -p -- ${_j_init:h} && command j init zsh >| $_j_init
+  fi
+  source $_j_init
+  unset _j_init
+  # WezTerm Rex: while the picker runs, the terminal sends Ctrl-h/j/k/l and
+  # Alt-j/k to it (see the fzf function in config.zsh).
+  function j-before-pick {
+    if [[ -n "$REX_SESSION" || "$TERM_PROGRAM" == WezTerm ]] && { : >/dev/tty } 2>/dev/null; then
+      printf '\033]1337;SetUserVar=WEZTERM_PICKER=Znpm\007' >/dev/tty
+    fi
+  }
+  function j-after-pick {
+    if [[ -n "$REX_SESSION" || "$TERM_PROGRAM" == WezTerm ]] && { : >/dev/tty } 2>/dev/null; then
+      printf '\033]1337;SetUserVar=WEZTERM_PICKER=\007' >/dev/tty
+    fi
+  }
+  alias zjump=j
+  return
+fi
+
 autoload -Uz chpwd_recent_dirs cdr
 autoload -U add-zsh-hook
 add-zsh-hook chpwd chpwd_recent_dirs

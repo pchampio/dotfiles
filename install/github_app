@@ -71,6 +71,7 @@ install_github_app jq "jqlang/jq" "https.*jq.*linux-amd64$" &
 install_github_app gh "cli/cli" "https.*gh_.*linux_amd64\.tar\.gz$" &
 install_github_app pi "badlogic/pi-mono" "https.*pi-linux-x64.*gz$" &
 install_github_app qrterminal "mdp/qrterminal" "https.*qrterminal_Linux_x86_64\.tar\.gz$" &
+install_github_app j "pchampio/j" "https.*/j-linux-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')\.tar\.gz$" &
 install_github_app btop "aristocratos/btop" "https.*btop-$(uname -m)-unknown-linux-musl\.tar\.gz$" &
 install_rex &
 
