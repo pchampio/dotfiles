@@ -403,6 +403,14 @@ ssh() {
 }
 
 
+# Cache sudo credentials with the password of the "PP" vault entry
+# (the same one as Ctrl+Shift+L), so sudo does not ask for it.
+rbw-sudo() {
+  sudo -n true 2>/dev/null && return 0
+  rbw get 2ac8a334-7607-42b5-9198-5c31c371599e | sudo -S -p '' -v 2>/dev/null && return 0
+  sudo -v
+}
+
 forti() {
   autoload -U colors && colors
   ok()   { print -P "%F{green}[✔]%f $*"; }
@@ -414,7 +422,7 @@ forti() {
   VPN_USER="$(rbw get 9cff1f6d-6731-4d00-a75b-84666d9b0482 --field username)"
 
   info "Requesting sudo access"
-  sudo -v || { err "sudo authentication failed"; return 1 }
+  rbw-sudo || { err "sudo authentication failed"; return 1 }
 
   if ! pgrep -x fctsched >/dev/null; then
     info "Starting FortiClient scheduler"
@@ -453,7 +461,7 @@ forti() {
 forti-down() {
   # --- Ask for sudo upfront to cache credentials ---
   echo "[+] Requesting sudo access to start fctsched..."
-  sudo -v   # Ask for password, cache credentials
+  rbw-sudo || return 1   # cache credentials with the vault password
 
   # --- Disconnect VPN ---
   echo "[+] Disconnecting VPN: $VPN_NAME"
