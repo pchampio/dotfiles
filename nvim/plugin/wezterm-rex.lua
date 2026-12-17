@@ -4,8 +4,26 @@ do
   local ok,splits=pcall(require,'rex_splits')
   if ok then splits.setup() end
 end
--- Loaded as a Neovim plugin. Inert outside a Rex terminal.
-if not vim.env.REX_SERVER or not vim.env.REX_SESSION or not vim.env.REX_BLOCK then return end
+-- Only Rex needs a separate yank operator to bypass the session buffer.
+local in_rex = vim.env.REX_SERVER and vim.env.REX_SESSION and vim.env.REX_BLOCK
+local system_yank = in_rex and '"+y' or 'y'
+vim.keymap.set('n', 'YY', system_yank .. 'y', { silent = true, desc = '  Copy Line System' })
+vim.keymap.set({ 'n', 'x' }, 'Y', system_yank, { silent = true, desc = '  Copy System' })
+
+local group = vim.api.nvim_create_augroup('WezTermRex', { clear = true })
+if not in_rex then
+  -- Lazy-loaded motions can replay a default yank with * explicitly selected.
+  vim.api.nvim_create_autocmd('TextYankPost', {
+    group = group,
+    callback = function()
+      local event = vim.v.event
+      if event.operator ~= 'y' or (event.regname ~= '' and event.regname ~= '*') then return end
+      if event.regtype == 'v' and #event.regcontents == 1 and event.regcontents[1] == '' then return end
+      vim.fn.setreg('+', event.regcontents, event.regtype)
+    end,
+  })
+  return
+end
 local rex=(vim.env.REX_BIN_DIR and (vim.env.REX_BIN_DIR..'/rex')) or 'rex'
 local function action(name,args)
   local result=vim.fn.system({rex,'-S',vim.env.REX_SERVER,'--autostart=false','api','call','client.action',vim.fn.json_encode{
@@ -63,7 +81,6 @@ local function configure()
       emit('\27]52;c;'..encode(table.concat(lines,'\n')..(kind=='V' and '\n' or ''))..'\7')
     end},paste={['*']=paste,['+']=plus_paste or function()return {{},'v'}end}}
 end
-local group=vim.api.nvim_create_augroup('WezTermRex',{clear=true})
 local exiting=false
 vim.api.nvim_create_autocmd({'VimEnter','ModeChanged'},{group=group,callback=function()
   local mode=vim.fn.mode()

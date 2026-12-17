@@ -65,16 +65,15 @@ vim.opt.isfname:remove ':'
 vim.g.matchparen_timeout = 1        -- https://github.com/neovim/neovim/blob/master/runtime/plugin/matchparen.vim#L15
 vim.g.matchparen_insert_timeout = 1 -- https://github.com/neovim/neovim/blob/master/runtime/plugin/matchparen.vim#L18
 
--- Lower y yank to/from * by default (inside nvim only, not system)
+-- Keep * as the default register. wezterm-rex.lua mirrors non-Rex yanks to +.
 vim.o.clipboard = 'unnamed'
--- Upper Y yank to system clipboard
 
 -- Define the clipboard configuration
 local clipboard_provider_path = vim.fn.expand '~'
     .. '/dotfiles/bin/clipboard-provider'
 local clipboard_config = {
   copy = {
-    ['+'] = 'env COPY_PROVIDERS=desktop ' .. clipboard_provider_path .. ' copy',
+    ['+'] = require('vim.ui.clipboard.osc52').copy('+'),
   },
   paste = {
     ['+'] = 'env PASTE_PROVIDERS=desktop '

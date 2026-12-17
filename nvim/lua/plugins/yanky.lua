@@ -17,10 +17,6 @@ return {
     }
     vim.keymap.set({ 'n', 'x' }, '<leader>P', function() Snacks.picker.yanky() end, { desc = 'Open Yank History' })
 
-    -- Upper Y yank to system clipboard
-    vim.keymap.set('n', 'YY', '"+yy', { silent = true, noremap = true, desc = "  Copy Line System" })
-    vim.keymap.set('', 'Y', '"+y', { silent = true, noremap = true, desc = "  Copy System" })
-
     vim.keymap.set('n', '[y', '<Plug>(YankyCycleForward)', { desc = '󰳺  Yank Cycle Backward', silent = true })
     vim.keymap.set('n', ']y', '<Plug>(YankyCycleBackward)', { desc = '󰳸  Yank Cycle Forward', silent = true })
     vim.keymap.set('n', '[Y', '<Plug>(YankyCycleBackward)', { desc = '_󰳸  Yank Cycle Forward', silent = true })

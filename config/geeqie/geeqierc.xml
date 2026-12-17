@@ -398,8 +398,8 @@
 
         main_window.x = "0" 
         main_window.y = "0" 
-        main_window.w = "1432" 
-        main_window.h = "854" 
+        main_window.w = "1110" 
+        main_window.h = "778" 
         main_window.maximized = "true" 
         main_window.hdivider_pos = "244" 
         main_window.vdivider_pos = "210" 
@@ -409,9 +409,9 @@
 
         float_window.x = "0" 
         float_window.y = "0" 
-        float_window.w = "260" 
-        float_window.h = "450" 
-        float_window.vdivider_pos = "-1" 
+        float_window.w = "553" 
+        float_window.h = "266" 
+        float_window.vdivider_pos = "184" 
 
         properties_window.w = "0" 
         properties_window.h = "0" 
@@ -454,7 +454,7 @@
         advanced_exif_window.h = "600" 
 
         animate = "true" >
-        <bar enabled = "true" width = "1165" >
+        <bar enabled = "true" width = "1959" >
             <clear/>
             <pane_histogram id = "histogram" title = "Linear Histogram on RGB" expanded = "true" histogram_channel = "4" histogram_mode = "0" />
             <pane_comment id = "title" title = "Titre" expanded = "true" key = "Xmp.dc.title" height = "40" />
