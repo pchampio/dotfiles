@@ -108,8 +108,8 @@ config.window_padding = {
 
 config.disable_default_key_bindings = true
 config.keys = {
-  -- CTRL-SHIFT-i activates the debug overlay
-  { key = "i", mods = "CTRL|SHIFT", action = act.ShowDebugOverlay },
+  -- CTRL-SHIFT-ALT-i activates the debug overlay (CTRL-SHIFT-i: image labels, rexterm)
+  { key = "i", mods = "CTRL|SHIFT|ALT", action = act.ShowDebugOverlay },
   -- zooms
   { key = "+", mods = "CTRL", action = act.IncreaseFontSize },
   { key = "-", mods = "CTRL", action = act.DecreaseFontSize },
